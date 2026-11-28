@@ -1,0 +1,506 @@
+substitutions:
+  name: esphome-web-esp32
+  friendly_name: ESPHome ESP32 Energy Monitor
+  # อัตราค่าไฟฟ้าเฉลี่ย (บาท/หน่วย kWh)
+  electricity_rate: "4.50"
+  # Load secrets from secrets.yaml.
+  telegram_bot_token: !secret telegram_bot_token
+  telegram_chat_id: !secret telegram_chat_id
+  thingspeak_write_api_key: !secret thingspeak_write_api_key
+  supabase_url: !secret supabase_url
+  supabase_service_key: !secret supabase_service_key
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  name_add_mac_suffix: false
+  project:
+    name: esphome.web
+    version: '2.0'
+  on_boot:
+    priority: -100
+    then:
+      - light.turn_on:
+          id: status_led
+          effect: "Breathing"
+
+esp32:
+  board: esp32dev
+  framework:
+    type: arduino
+
+# Enable logging and reduce noise from network latency.
+logger:
+  level: INFO
+  logs:
+    component: ERROR
+
+# Enable OTA updates with password protection.
+ota:
+  platform: esphome
+  password: !secret ota_password
+
+api:
+  reboot_timeout: 0s
+
+improv_serial:
+
+# HTTP requests for Telegram and ThingSpeak.
+http_request:
+  useragent: esphome/esp32
+  timeout: 10s
+  verify_ssl: false
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  fast_connect: true
+  power_save_mode: NONE
+  ap: {}
+  on_connect:
+    then:
+      - light.turn_on:
+          id: status_led
+          effect: "Breathing"
+  on_disconnect:
+    then:
+      # Keep the status LED on when Wi-Fi disconnects.
+      - light.turn_on:
+          id: status_led
+          effect: none
+          brightness: 100%
+
+captive_portal:
+
+mdns:
+  disabled: false
+
+web_server:
+
+# ========================================================
+# 1. I2C hardware (ESP32 defaults: SDA=GPIO21, SCL=GPIO22)
+# ========================================================
+i2c:
+  sda: GPIO21
+  scl: GPIO22
+  scan: true
+  frequency: 400kHz
+
+# 16x2 I2C LCD display
+display:
+  - platform: lcd_pcf8574
+    dimensions: 16x2
+    address: 0x27
+    id: lcd_display
+    update_interval: 1s
+    lambda: |-
+      if (id(lcd_backlight_switch).state) {
+        it.backlight();
+      } else {
+        it.no_backlight();
+      }
+
+      // บรรทัดที่ 1: แรงดัน และ กระแส
+      if (id(pzem_voltage).has_state() && id(pzem_current).has_state()) {
+        it.printf(0, 0, "V:%3.0fV I:%5.2fA", id(pzem_voltage).state, id(pzem_current).state);
+      } else {
+        it.print(0, 0, "V:---V   I:--.--A");
+      }
+
+      // บรรทัดที่ 2: กำลังไฟฟ้า และ เวลาปัจจุบัน
+      auto time = id(sntp_time).now();
+      if (id(pzem_power_id).has_state() && time.is_valid()) {
+        it.printf(0, 1, "P:%4.0fW %02d:%02d:%02d", id(pzem_power_id).state, time.hour, time.minute, time.second);
+      } else if (time.is_valid()) {
+        it.printf(0, 1, "P:----W %02d:%02d:%02d", time.hour, time.minute, time.second);
+      } else {
+        it.print(0, 1, "P:----W --:--:--");
+      }
+
+# Configuration note.
+time:
+  - platform: sntp
+    id: sntp_time
+    timezone: "Asia/Bangkok"
+    on_time_sync:
+      then:
+        - lambda: |-
+            static bool start_time_recorded = false;
+            if (!start_time_recorded) {
+              auto time = id(sntp_time).now();
+              if (time.is_valid()) {
+                time_t start_epoch = time.timestamp - (millis() / 1000);
+                auto start_time = ESPTime::from_epoch_local(start_epoch);
+                char buffer[32];
+                start_time.strftime(buffer, sizeof(buffer), "%d/%m/%Y %H:%M:%S");
+                id(system_start_time).publish_state(std::string(buffer));
+                start_time_recorded = true;
+                if (id(daily_report_pending)) {
+                  id(send_daily_telegram_report).execute();
+                }
+              }
+            }
+    # Save the daily value before midnight and upload it independently of ThingSpeak.
+    on_time:
+      - seconds: 45
+        minutes: 59
+        hours: 23
+        then:
+          - if:
+              condition:
+                and:
+                  - lambda: 'return id(sntp_time).now().is_valid() && id(pzem_daily_energy).has_state();'
+                  - lambda: |-
+                      auto now = id(sntp_time).now();
+                      int day_key = now.year * 10000 + now.month * 100 + now.day_of_month;
+                      return id(daily_report_day) != day_key;
+              then:
+                - lambda: |-
+                    auto now = id(sntp_time).now();
+                    id(daily_report_day) = now.year * 10000 + now.month * 100 + now.day_of_month;
+                    id(daily_report_energy) = id(pzem_daily_energy).state;
+                    id(daily_report_pending) = true;
+                - script.execute: send_daily_telegram_report
+          - if:
+              condition:
+                and:
+                  - wifi.connected:
+                  - lambda: 'return id(pzem_daily_energy).has_state();'
+              then:
+                - http_request.get:
+                    url: !lambda |-
+                      char url[180];
+                      snprintf(url, sizeof(url),
+                        "http://api.thingspeak.com/update?api_key=${thingspeak_write_api_key}&field4=%.3f",
+                        id(pzem_daily_energy).state);
+                      return std::string(url);
+
+# ========================================================
+# 2. PWM hardware and status LED
+# ========================================================
+output:
+  # Onboard LED (GPIO2)
+  - platform: ledc
+    id: onboard_led
+    pin: GPIO2
+    frequency: 1000 Hz
+
+
+# Configure the status light with an automatic breathing effect.
+light:
+  - platform: monochromatic
+    output: onboard_led
+    name: "ไฟสถานะ LED (Status LED)"
+    id: status_led
+    restore_mode: ALWAYS_ON
+    effects:
+      - pulse:
+          name: "Breathing"
+          transition_length: 1s
+          update_interval: 2s
+          min_brightness: 0.0
+          max_brightness: 1.0
+
+globals:
+  - id: daily_report_pending
+    type: bool
+    restore_value: yes
+    initial_value: 'false'
+  - id: daily_report_energy
+    type: float
+    restore_value: yes
+    initial_value: '0.0'
+  - id: daily_report_day
+    type: int
+    restore_value: yes
+    initial_value: '0'
+
+# ========================================================
+# 3. Scripts
+# ========================================================
+script:
+  - id: send_daily_telegram_report
+    mode: single
+    then:
+      - while:
+          condition:
+            lambda: 'return id(daily_report_pending);'
+          then:
+            - if:
+                condition:
+                  wifi.connected:
+                then:
+                  - http_request.post:
+                      url: "https://api.telegram.org/bot${telegram_bot_token}/sendMessage"
+                      headers:
+                        Content-Type: application/json
+                      json:
+                        chat_id: "${telegram_chat_id}"
+                        text: !lambda |-
+                          char msg[160];
+                          float cost = id(daily_report_energy) * ${electricity_rate};
+                          snprintf(msg, sizeof(msg),
+                            "📊 [สรุปยอดใช้ไฟประจำวัน]\nพลังงานไฟฟ้ารวม: %.3f kWh\nค่าไฟประมาณ: %.2f บาท",
+                            id(daily_report_energy), cost);
+                          return std::string(msg);
+                      on_response:
+                        then:
+                          - if:
+                              condition:
+                                lambda: 'return response->status_code == 200;'
+                              then:
+                                - lambda: 'id(daily_report_pending) = false;'
+                                - logger.log: "Daily Telegram report delivered"
+                              else:
+                                - logger.log:
+                                    format: "Daily Telegram request returned HTTP %d; will retry"
+                                    args: [ 'response->status_code' ]
+                      on_error:
+                        then:
+                          - logger.log: "Daily Telegram request failed; will retry"
+            - if:
+                condition:
+                  lambda: 'return id(daily_report_pending);'
+                then:
+                  - delay: 60s
+  # Send a Telegram alert with the current measured at that moment.
+  - id: send_telegram_alert
+    mode: single
+    then:
+      - if:
+          condition:
+            wifi.connected:
+          then:
+            - http_request.post:
+                url: "https://api.telegram.org/bot${telegram_bot_token}/sendMessage"
+                headers:
+                  Content-Type: application/json
+                json:
+                  chat_id: "${telegram_chat_id}"
+                  text: !lambda |-
+                    char msg[160];
+                    snprintf(msg, sizeof(msg),
+                      "⚠️ [แจ้งเตือน ESPHome]\nกระแสไฟฟ้าสูงเกินพิกัด: %.2f A!\nโปรดตรวจสอบระบบด่วน",
+                      id(pzem_current).has_state() ? id(pzem_current).state : 0.0f);
+                    return std::string(msg);
+            # Wait 60 seconds to prevent repeated alert messages.
+            - delay: 60s
+
+  # Send realtime voltage, current, and power data to ThingSpeak.
+  # Run in a separate script so the interval loop can continue.
+  - id: send_thingspeak_realtime
+    mode: single
+    then:
+      - if:
+          condition:
+            and:
+              - wifi.connected:
+              - lambda: >-
+                  return id(pzem_voltage).has_state() && id(pzem_current).has_state() &&
+                         id(pzem_power_id).has_state();
+          then:
+            - http_request.get:
+                url: !lambda |-
+                  char url[200];
+                  // ใช้ http:// แทน https:// เพื่อลดเวลา TLS Handshake จากประมาณ 1700 ms เหลือประมาณ 100 ms
+                  snprintf(url, sizeof(url),
+                    "http://api.thingspeak.com/update?api_key=${thingspeak_write_api_key}&field1=%.2f&field2=%.3f&field3=%.2f",
+                    id(pzem_voltage).state, id(pzem_current).state, id(pzem_power_id).state);
+                  return std::string(url);
+
+# ========================================================
+# Send voltage, current, and power data to ThingSpeak every 20 seconds.
+# Use a separate script to keep the interval loop responsive.
+# ========================================================
+  # ส่งข้อมูลสรุปขึ้น Supabase Cloud Database ทุกๆ 1 นาที (เก็บระยะยาวสำหรับ GitHub Pages Dashboard)
+  - id: send_supabase_log
+    mode: single
+    then:
+      - if:
+          condition:
+            and:
+              - wifi.connected:
+              - lambda: >-
+                  return std::string("${supabase_url}").find("YOUR_PROJECT_ID") == std::string::npos &&
+                         id(pzem_voltage).has_state() && id(pzem_current).has_state() &&
+                         id(pzem_power_id).has_state() && id(pzem_daily_energy).has_state();
+          then:
+            - http_request.post:
+                url: "${supabase_url}/rest/v1/energy_logs"
+                headers:
+                  apikey: "${supabase_service_key}"
+                  Content-Type: "application/json"
+                  Prefer: "return=minimal"
+                body: !lambda |-
+                  char json_body[280];
+                  float v = id(pzem_voltage).state;
+                  float c = id(pzem_current).state;
+                  float p = id(pzem_power_id).state;
+                  float pf = id(pzem_power_factor).has_state() ? id(pzem_power_factor).state : 0.0f;
+                  float e = id(pzem_energy).has_state() ? id(pzem_energy).state : 0.0f;
+                  float f = id(pzem_frequency).has_state() ? id(pzem_frequency).state : 0.0f;
+                  float de = id(pzem_daily_energy).state;
+                  float cost = de * ${electricity_rate};
+                  snprintf(json_body, sizeof(json_body),
+                    "{\"voltage\":%.2f,\"current\":%.3f,\"power\":%.2f,\"power_factor\":%.3f,\"energy_total\":%.1f,\"frequency\":%.2f,\"daily_energy\":%.3f,\"estimated_cost\":%.2f}",
+                    v, c, p, pf, e, f, de, cost);
+                  return std::string(json_body);
+
+interval:
+  - interval: 20s
+    then:
+      - script.execute: send_thingspeak_realtime
+  - interval: 60s
+    then:
+      - script.execute: send_supabase_log
+
+# ========================================================
+# 4. Hardware UART 2 (for PZEM-004T V3.0)
+# Avoid GPIO16/17 on ESP32-WROVER boards with PSRAM.
+# ========================================================
+uart:
+  id: uart_pzem
+  tx_pin: GPIO17
+  rx_pin: GPIO16
+  baud_rate: 9600
+
+# ========================================================
+# 6. Web UI Controls
+# ========================================================
+button:
+  - platform: restart
+    name: "รีสตาร์ทอุปกรณ์ (Restart ESP)"
+    id: restart_button
+    icon: "mdi:restart"
+
+  - platform: template
+    name: "ทดสอบส่ง Telegram (Test Telegram)"
+    id: test_telegram_button
+    icon: "mdi:telegram"
+    on_press:
+      - script.execute: send_telegram_alert
+
+  - platform: template
+    name: "ทดสอบส่ง Daily Energy (Test ThingSpeak Daily)"
+    id: test_daily_energy_button
+    icon: "mdi:cloud-upload"
+    on_press:
+      - http_request.get:
+          url: !lambda |-
+            char url[180];
+            snprintf(url, sizeof(url),
+              "http://api.thingspeak.com/update?api_key=${thingspeak_write_api_key}&field4=%.3f",
+              id(pzem_daily_energy).has_state() ? id(pzem_daily_energy).state : 0.0f);
+            return std::string(url);
+
+switch:
+  - platform: template
+    name: "ไฟหน้าจอ LCD (Backlight)"
+    id: lcd_backlight_switch
+    icon: "mdi:lightbulb"
+    optimistic: true
+    restore_mode: ALWAYS_ON
+    turn_on_action:
+      - component.update: lcd_display
+    turn_off_action:
+      - component.update: lcd_display
+
+# ========================================================
+# 7. Sensors & Telemetry
+# ========================================================
+text_sensor:
+  - platform: wifi_info
+    ssid:
+      name: "2.2 ชื่อ WiFi (SSID)"
+      id: wifi_ssid
+      icon: "mdi:wifi-cog"
+    ip_address:
+      name: "2.3 หมายเลข IP (IP Address)"
+      id: wifi_ip
+      icon: "mdi:ip-network"
+
+  - platform: template
+    name: "เวลาปัจจุบัน (Current Time)"
+    id: current_time_sensor
+    icon: "mdi:clock-digital"
+    update_interval: 30s
+    lambda: |-
+      auto time = id(sntp_time).now();
+      if (!time.is_valid()) {
+        return std::string("กำลังดึงเวลา...");
+      }
+      char buffer[32];
+      time.strftime(buffer, sizeof(buffer), "%d/%m/%Y %H:%M:%S");
+      return std::string(buffer);
+
+  - platform: template
+    name: "เวลาเริ่มทำงาน (System Start Time)"
+    id: system_start_time
+    icon: "mdi:clock-start"
+    update_interval: never
+
+sensor:
+  - platform: pzemac
+    id: pzem_sensor
+    address: 0x01
+    update_interval: 5s
+    voltage:
+      name: "1.1 แรงดันไฟฟ้า (Voltage)"
+      id: pzem_voltage
+      icon: "mdi:flash-outline"
+    current:
+      name: "1.2 กระแสไฟฟ้า (Current)"
+      id: pzem_current
+      icon: "mdi:current-ac"
+      on_value_range:
+        - above: 40.0
+          then:
+            - script.execute: send_telegram_alert
+    power:
+      name: "1.3 กำลังไฟฟ้า (Active Power)"
+      id: pzem_power_id
+      icon: "mdi:lightning-bolt"
+    power_factor:
+      name: "1.4 เพาเวอร์แฟกเตอร์ (Power Factor)"
+      id: pzem_power_factor
+      icon: "mdi:angle-acute"
+    energy:
+      name: "1.5 พลังงานไฟฟ้ารวม (Total Energy)"
+      id: pzem_energy
+      icon: "mdi:counter"
+    frequency:
+      name: "1.6 ความถี่ไฟฟ้า (Frequency)"
+      id: pzem_frequency
+      icon: "mdi:sine-wave"
+
+  - platform: total_daily_energy
+    name: "1.7 พลังงานไฟฟ้าวันนี้ (Daily Energy)"
+    power_id: pzem_power_id
+    time_id: sntp_time
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 3
+    id: pzem_daily_energy
+    icon: "mdi:calendar-today"
+    filters:
+      - multiply: 0.001
+
+  - platform: wifi_signal
+    name: "2.1 ระดับสัญญาณ WiFi (WiFi Signal)"
+    icon: "mdi:wifi"
+    update_interval: 60s
+
+# ========================================================
+# 8. UDP Broadcast (ส่งค่าแบบ Realtime ไปยังจอ CYD ที่ IP 192.168.1.250)
+# ========================================================
+udp:
+  update_interval: 5s
+  addresses:
+    - 192.168.1.250
+  sensors:
+    - pzem_voltage
+    - pzem_current
+    - pzem_power_id
+    - pzem_power_factor
+    - pzem_energy
+    - pzem_frequency
+    - pzem_daily_energy

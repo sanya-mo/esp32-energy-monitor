@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ESP32 Energy Monitor Dashboard</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <style>
+    body { background-color: #0f172a; color: #f8fafc; font-family: system-ui, -apple-system, sans-serif; }
+    .card { background-color: #1e293b; border: 1px solid #334155; border-radius: 0.75rem; }
+  </style>
+</head>
+<body class="min-h-screen p-4 md:p-6">
+  <div class="max-w-7xl mx-auto space-y-6">
+    <!-- Header -->
+    <header class="flex flex-col md:flex-row md:items-center md:justify-between gap-4 card p-4">
+      <div>
+        <div class="flex items-center gap-3">
+          <h1 class="text-xl md:text-2xl font-bold text-sky-400">⚡ ESP32 Energy Monitor</h1>
+          <span id="statusBadge" class="px-2.5 py-0.5 text-xs font-semibold rounded-full bg-amber-500/20 text-amber-300">
+            รอตั้งค่า Supabase
+          </span>
+        </div>
+        <p id="lastUpdated" class="text-xs text-slate-400 mt-1">อัปเดตล่าสุด: -</p>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-2">
+        <select id="timeRange" class="bg-slate-800 border border-slate-600 text-sm rounded-lg px-3 py-1.5 text-slate-200">
+          <option value="1">1 ชั่วโมงล่าสุด</option>
+          <option value="6">6 ชั่วโมงล่าสุด</option>
+          <option value="24" selected>24 ชั่วโมงล่าสุด</option>
+          <option value="168">7 วันล่าสุด</option>
+          <option value="720">30 วันล่าสุด</option>
+        </select>
+        <button id="refreshBtn" class="bg-sky-600 hover:bg-sky-500 text-white text-sm font-medium px-3 py-1.5 rounded-lg transition">
+          รีเฟรช
+        </button>
+        <button id="settingsBtn" class="bg-slate-700 hover:bg-slate-600 text-slate-200 text-sm font-medium px-3 py-1.5 rounded-lg transition">
+          ⚙️ ตั้งค่า Supabase
+        </button>
+      </div>
+    </header>
+
+    <!-- KPI Cards -->
+    <section class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+      <div class="card p-4">
+        <p class="text-xs text-slate-400 uppercase tracking-wider">Active Power</p>
+        <p id="kpiPower" class="text-3xl font-bold text-yellow-400 mt-2">- W</p>
+        <p id="kpiPf" class="text-xs text-slate-400 mt-1">PF: -</p>
+      </div>
+      <div class="card p-4">
+        <p class="text-xs text-slate-400 uppercase tracking-wider">Voltage / Freq</p>
+        <p id="kpiVoltage" class="text-3xl font-bold text-slate-100 mt-2">- V</p>
+        <p id="kpiFreq" class="text-xs text-slate-400 mt-1">ความถี่: - Hz</p>
+      </div>
+      <div class="card p-4">
+        <p class="text-xs text-slate-400 uppercase tracking-wider">Current</p>
+        <p id="kpiCurrent" class="text-3xl font-bold text-sky-400 mt-2">- A</p>
+        <p id="kpiCurrentWarn" class="text-xs text-slate-400 mt-1">พิกัดแจ้งเตือน: 40 A</p>
+      </div>
+      <div class="card p-4">
+        <p class="text-xs text-slate-400 uppercase tracking-wider">Daily Energy & Cost</p>
+        <p id="kpiDaily" class="text-3xl font-bold text-emerald-400 mt-2">- kWh</p>
+        <p id="kpiCost" class="text-xs text-sky-300 mt-1">ค่าไฟวันนี้: - บาท</p>
+      </div>
+    </section>
+
+    <!-- Charts -->
+    <section class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+      <div class="card p-4">
+        <h2 class="text-sm font-semibold text-slate-300 mb-3">📈 กำลังไฟฟ้า (W) และกระแส (A)</h2>
+        <div class="h-72">
+          <canvas id="powerChart"></canvas>
+        </div>
+      </div>
+      <div class="card p-4">
+        <h2 class="text-sm font-semibold text-slate-300 mb-3">📊 สรุปการใช้ไฟรายวัน (kWh / บาท)</h2>
+        <div class="h-72">
+          <canvas id="dailyChart"></canvas>
+        </div>
+      </div>
+    </section>
+
+    <!-- Recent Data Table -->
+    <section class="card p-4 overflow-x-auto">
+      <h2 class="text-sm font-semibold text-slate-300 mb-3">📋 บันทึกล่าสุด 10 รายการ</h2>
+      <table class="w-full text-sm text-left text-slate-300">
+        <thead class="text-xs text-slate-400 uppercase border-b border-slate-700">
+          <tr>
+            <th class="py-2 px-3">เวลา</th>
+            <th class="py-2 px-3">แรงดัน (V)</th>
+            <th class="py-2 px-3">กระแส (A)</th>
+            <th class="py-2 px-3">กำลังไฟ (W)</th>
+            <th class="py-2 px-3">PF</th>
+            <th class="py-2 px-3">วันนี้ (kWh)</th>
+            <th class="py-2 px-3">ค่าไฟ (฿)</th>
+          </tr>
+        </thead>
+        <tbody id="recentTableBody" class="divide-y divide-slate-800">
+          <tr><td colspan="7" class="py-4 text-center text-slate-500">ยังไม่มีข้อมูล</td></tr>
+        </tbody>
+      </table>
+    </section>
+  </div>
+
+  <!-- Settings Modal -->
+  <div id="settingsModal" class="fixed inset-0 bg-black/70 hidden items-center justify-center p-4 z-50">
+    <div class="card max-w-md w-full p-6 space-y-4">
+      <h3 class="text-lg font-bold text-slate-100">⚙️ ตั้งค่าการเชื่อมต่อ Supabase</h3>
+      <p class="text-xs text-slate-400">
+        ใช้ <strong>Project URL</strong> และ <strong>anon (public) key</strong> จาก Supabase Dashboard → Settings → API
+        (ข้อมูลจะถูกบันทึกไว้ในเบราว์เซอร์ของคุณ หรือแก้ค่าเริ่มต้นในไฟล์ <code>docs/index.html</code> ได้เลย)
+      </p>
+      <div class="space-y-3">
+        <div>
+          <label class="block text-xs text-slate-300 mb-1">Supabase URL</label>
+          <input id="inputUrl" type="url" placeholder="https://xxxxxxxxxxxx.supabase.co"
+                 class="w-full bg-slate-900 border border-slate-600 rounded-lg px-3 py-2 text-sm text-white" />
+        </div>
+        <div>
+          <label class="block text-xs text-slate-300 mb-1">Supabase Anon Key (Public Read-Only)</label>
+          <input id="inputKey" type="text" placeholder="eyJhbGciOiJIUzI1NiIsInR5cCI6..."
+                 class="w-full bg-slate-900 border border-slate-600 rounded-lg px-3 py-2 text-sm text-white" />
+        </div>
+      </div>
+      <div class="flex justify-end gap-2 pt-2">
+        <button id="closeModalBtn" class="px-4 py-2 text-sm rounded-lg bg-slate-700 hover:bg-slate-600">ยกเลิก</button>
+        <button id="saveSettingsBtn" class="px-4 py-2 text-sm rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-medium">บันทึกและโหลดข้อมูล</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // ========================================================
+    // ค่าเริ่มต้น (ใส่ค่าจริงตรงนี้ได้ หากต้องการให้เปิด GitHub Pages แล้วแสดงผลทันทีโดยไม่ต้องกรอกซ้ำ)
+    // ใช้เฉพาะ anon public key เท่านั้น (ห้ามใส่ service_role key ในไฟล์นี้เด็ดขาด!)
+    // ========================================================
+    const DEFAULT_SUPABASE_URL = "https://vaeyadwtjlrexvxtqlee.supabase.co";
+    const DEFAULT_SUPABASE_ANON_KEY = "";
+
+    let supabaseClient = null;
+    let powerChart = null;
+    let dailyChart = null;
+
+    const getConfig = () => ({
+      url: localStorage.getItem("sb_url") || DEFAULT_SUPABASE_URL,
+      key: localStorage.getItem("sb_key") || DEFAULT_SUPABASE_ANON_KEY,
+    });
+
+    const initClient = () => {
+      const { url, key } = getConfig();
+      if (!url || !key) return false;
+      supabaseClient = window.supabase.createClient(url, key);
+      return true;
+    };
+
+    const setStatus = (text, colorClass) => {
+      const el = document.getElementById("statusBadge");
+      el.textContent = text;
+      el.className = `px-2.5 py-0.5 text-xs font-semibold rounded-full ${colorClass}`;
+    };
+
+    const loadDashboard = async () => {
+      if (!supabaseClient && !initClient()) {
+        setStatus("รอตั้งค่า Supabase", "bg-amber-500/20 text-amber-300");
+        return;
+      }
+
+      const hours = Number(document.getElementById("timeRange").value);
+      const since = new Date(Date.now() - hours * 3600 * 1000).toISOString();
+
+      setStatus("กำลังโหลด...", "bg-sky-500/20 text-sky-300");
+
+      const { data, error } = await supabaseClient
+        .from("energy_logs")
+        .select("*")
+        .gte("created_at", since)
+        .order("created_at", { ascending: true })
+        .limit(5000);
+
+      if (error) {
+        console.error(error);
+        setStatus("เชื่อมต่อผิดพลาด", "bg-red-500/20 text-red-300");
+        return;
+      }
+
+      if (!data || data.length === 0) {
+        setStatus("เชื่อมต่อแล้ว (ยังไม่มีข้อมูล)", "bg-emerald-500/20 text-emerald-300");
+        return;
+      }
+
+      setStatus("ONLINE", "bg-emerald-500/20 text-emerald-300");
+      const latest = data[data.length - 1];
+      document.getElementById("lastUpdated").textContent =
+        "อัปเดตล่าสุด: " + new Date(latest.created_at).toLocaleString("th-TH");
+
+      // KPIs
+      document.getElementById("kpiPower").textContent = `${(latest.power ?? 0).toFixed(0)} W`;
+      document.getElementById("kpiPf").textContent = `PF: ${(latest.power_factor ?? 0).toFixed(2)}`;
+      document.getElementById("kpiVoltage").textContent = `${(latest.voltage ?? 0).toFixed(1)} V`;
+      document.getElementById("kpiFreq").textContent = `ความถี่: ${(latest.frequency ?? 0).toFixed(1)} Hz`;
+
+      const currentEl = document.getElementById("kpiCurrent");
+      currentEl.textContent = `${(latest.current ?? 0).toFixed(2)} A`;
+      currentEl.className = latest.current > 40
+        ? "text-3xl font-bold text-red-400 mt-2"
+        : "text-3xl font-bold text-sky-400 mt-2";
+
+      document.getElementById("kpiDaily").textContent = `${(latest.daily_energy ?? 0).toFixed(3)} kWh`;
+      document.getElementById("kpiCost").textContent = `ค่าไฟวันนี้: ${(latest.estimated_cost ?? 0).toFixed(2)} บาท`;
+
+      renderPowerChart(data);
+      renderDailyChart(data);
+      renderTable(data.slice(-10).reverse());
+    };
+
+    const renderPowerChart = (data) => {
+      const labels = data.map(d => new Date(d.created_at).toLocaleTimeString("th-TH", { hour: "2-digit", minute: "2-digit" }));
+      const powers = data.map(d => d.power ?? 0);
+      const currents = data.map(d => d.current ?? 0);
+
+      if (powerChart) powerChart.destroy();
+      powerChart = new Chart(document.getElementById("powerChart"), {
+        type: "line",
+        data: {
+          labels,
+          datasets: [
+            { label: "Power (W)", data: powers, borderColor: "#facc15", backgroundColor: "rgba(250,204,21,0.1)", tension: 0.3, pointRadius: 0, yAxisID: "y" },
+            { label: "Current (A)", data: currents, borderColor: "#38bdf8", tension: 0.3, pointRadius: 0, yAxisID: "y1" },
+          ],
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          interaction: { mode: "index", intersect: false },
+          plugins: { legend: { labels: { color: "#cbd5e1" } } },
+          scales: {
+            x: { ticks: { color: "#94a3b8", maxTicksLimit: 8 }, grid: { color: "#1e293b" } },
+            y: { type: "linear", position: "left", ticks: { color: "#facc15" }, grid: { color: "#334155" } },
+            y1: { type: "linear", position: "right", ticks: { color: "#38bdf8" }, grid: { drawOnChartArea: false } },
+          },
+        },
+      });
+    };
+
+    const renderDailyChart = (data) => {
+      // สรุปค่าสูงสุดของ daily_energy ในแต่ละวัน
+      const byDay = {};
+      for (const row of data) {
+        const day = new Date(row.created_at).toLocaleDateString("th-TH", { day: "2-digit", month: "short" });
+        if (!byDay[day] || (row.daily_energy ?? 0) > byDay[day].kwh) {
+          byDay[day] = { kwh: row.daily_energy ?? 0, cost: row.estimated_cost ?? 0 };
+        }
+      }
+      const labels = Object.keys(byDay);
+      const kwhs = labels.map(d => byDay[d].kwh);
+      const costs = labels.map(d => byDay[d].cost);
+
+      if (dailyChart) dailyChart.destroy();
+      dailyChart = new Chart(document.getElementById("dailyChart"), {
+        type: "bar",
+        data: {
+          labels,
+          datasets: [
+            { label: "Energy (kWh)", data: kwhs, backgroundColor: "#4ade80", borderRadius: 4 },
+            { label: "Cost (THB)", data: costs, backgroundColor: "#38bdf8", borderRadius: 4 },
+          ],
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          plugins: { legend: { labels: { color: "#cbd5e1" } } },
+          scales: {
+            x: { ticks: { color: "#94a3b8" }, grid: { display: false } },
+            y: { ticks: { color: "#94a3b8" }, grid: { color: "#334155" } },
+          },
+        },
+      });
+    };
+
+    const renderTable = (rows) => {
+      const tbody = document.getElementById("recentTableBody");
+      tbody.innerHTML = rows.map(r => `
+        <tr class="hover:bg-slate-800/50">
+          <td class="py-2 px-3">${new Date(r.created_at).toLocaleString("th-TH")}</td>
+          <td class="py-2 px-3">${(r.voltage ?? 0).toFixed(1)}</td>
+          <td class="py-2 px-3 ${r.current > 40 ? 'text-red-400 font-bold' : ''}">${(r.current ?? 0).toFixed(2)}</td>
+          <td class="py-2 px-3 text-yellow-300">${(r.power ?? 0).toFixed(0)}</td>
+          <td class="py-2 px-3">${(r.power_factor ?? 0).toFixed(2)}</td>
+          <td class="py-2 px-3 text-emerald-300">${(r.daily_energy ?? 0).toFixed(3)}</td>
+          <td class="py-2 px-3 text-sky-300">${(r.estimated_cost ?? 0).toFixed(2)}</td>
+        </tr>
+      `).join("");
+    };
+
+    // Modal & Events
+    const modal = document.getElementById("settingsModal");
+    document.getElementById("settingsBtn").onclick = () => {
+      const cfg = getConfig();
+      document.getElementById("inputUrl").value = cfg.url;
+      document.getElementById("inputKey").value = cfg.key;
+      modal.classList.remove("hidden");
+      modal.classList.add("flex");
+    };
+    document.getElementById("closeModalBtn").onclick = () => {
+      modal.classList.add("hidden");
+      modal.classList.remove("flex");
+    };
+    document.getElementById("saveSettingsBtn").onclick = () => {
+      localStorage.setItem("sb_url", document.getElementById("inputUrl").value.trim());
+      localStorage.setItem("sb_key", document.getElementById("inputKey").value.trim());
+      modal.classList.add("hidden");
+      modal.classList.remove("flex");
+      initClient();
+      loadDashboard();
+    };
+    document.getElementById("refreshBtn").onclick = loadDashboard;
+    document.getElementById("timeRange").onchange = loadDashboard;
+
+    // Initial load & auto-refresh every 30s
+    loadDashboard();
+    setInterval(loadDashboard, 30000);
+  </script>
+</body>
+</html>
