@@ -44,7 +44,7 @@
     </header>
 
     <!-- KPI Cards -->
-    <section class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+    <section class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-4">
       <div class="card p-4">
         <p class="text-xs text-slate-400 uppercase tracking-wider">Active Power</p>
         <p id="kpiPower" class="text-3xl font-bold text-yellow-400 mt-2">- W</p>
@@ -65,6 +65,11 @@
         <p id="kpiDaily" class="text-3xl font-bold text-emerald-400 mt-2">- kWh</p>
         <p id="kpiCost" class="text-xs text-sky-300 mt-1">ค่าไฟวันนี้: - บาท</p>
       </div>
+      <div class="card p-4 col-span-2 md:col-span-1">
+        <p class="text-xs text-slate-400 uppercase tracking-wider">Monthly Energy & Cost</p>
+        <p id="kpiMonthly" class="text-3xl font-bold text-purple-400 mt-2">- kWh</p>
+        <p id="kpiMonthlyCost" class="text-xs text-sky-300 mt-1">ค่าไฟเดือนนี้: - บาท</p>
+      </div>
     </section>
 
     <!-- Charts -->
@@ -79,6 +84,35 @@
         <h2 class="text-sm font-semibold text-slate-300 mb-3">📊 สรุปการใช้ไฟรายวัน (kWh / บาท)</h2>
         <div class="h-72">
           <canvas id="dailyChart"></canvas>
+        </div>
+      </div>
+    </section>
+
+    <!-- Monthly Summary -->
+    <section class="card p-4 space-y-4">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <h2 class="text-sm font-semibold text-slate-300">📅 สรุปการใช้ไฟรายเดือน (kWh / บาท)</h2>
+        <span id="monthlySummaryHint" class="text-xs text-slate-400">คำนวณจากยอดสะสมรายวันในแต่ละเดือน</span>
+      </div>
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 items-center">
+        <div class="h-64">
+          <canvas id="monthlyChart"></canvas>
+        </div>
+        <div class="overflow-x-auto">
+          <table class="w-full text-sm text-left text-slate-300">
+            <thead class="text-xs text-slate-400 uppercase border-b border-slate-700">
+              <tr>
+                <th class="py-2 px-3">เดือน</th>
+                <th class="py-2 px-3">จำนวนวัน</th>
+                <th class="py-2 px-3">รวม (kWh)</th>
+                <th class="py-2 px-3">เฉลี่ย/วัน</th>
+                <th class="py-2 px-3">ค่าไฟ (฿)</th>
+              </tr>
+            </thead>
+            <tbody id="monthlyTableBody" class="divide-y divide-slate-800">
+              <tr><td colspan="5" class="py-4 text-center text-slate-500">ยังไม่มีข้อมูล</td></tr>
+            </tbody>
+          </table>
         </div>
       </div>
     </section>
@@ -143,6 +177,8 @@
     let supabaseClient = null;
     let powerChart = null;
     let dailyChart = null;
+    let monthlyChart = null;
+    let monthCache = { key: "", fetchedAt: 0, rows: [] };
 
     const getConfig = () => ({
       url: localStorage.getItem("sb_url") || DEFAULT_SUPABASE_URL,
@@ -162,6 +198,84 @@
       el.className = `px-2.5 py-0.5 text-xs font-semibold rounded-full ${colorClass}`;
     };
 
+    const fetchAllLogsSince = async (since) => {
+      const pageSize = 1000;
+      const maxRows = 50000;
+      const cols = "created_at,power,current,daily_energy,estimated_cost";
+
+      const first = await supabaseClient
+        .from("energy_logs")
+        .select(cols, { count: "exact" })
+        .gte("created_at", since)
+        .order("created_at", { ascending: true })
+        .range(0, pageSize - 1);
+
+      if (first.error) return { data: null, error: first.error };
+
+      const all = first.data ? [...first.data] : [];
+      if (all.length < pageSize) return { data: all, error: null };
+
+      const total = Math.min(first.count ?? maxRows, maxRows);
+      const offsets = [];
+      for (let offset = pageSize; offset < total; offset += pageSize) {
+        offsets.push(offset);
+      }
+
+      // Fetch remaining pages in small parallel batches to stay responsive
+      const batchSize = 6;
+      for (let i = 0; i < offsets.length; i += batchSize) {
+        const batch = offsets.slice(i, i + batchSize);
+        const results = await Promise.all(
+          batch.map((offset) =>
+            supabaseClient
+              .from("energy_logs")
+              .select(cols)
+              .gte("created_at", since)
+              .order("created_at", { ascending: true })
+              .range(offset, offset + pageSize - 1)
+          )
+        );
+        for (const res of results) {
+          if (res.error) return { data: null, error: res.error };
+          if (res.data && res.data.length > 0) all.push(...res.data);
+          if (!res.data || res.data.length < pageSize) return { data: all, error: null };
+        }
+      }
+
+      return { data: all, error: null };
+    };
+
+    // Min-Max downsampling per time bucket: preserves real peak/low measurements without averaging
+    const downsampleMinMax = (rows, targetPoints = 500) => {
+      if (rows.length <= targetPoints) return rows;
+      const bucketCount = Math.floor(targetPoints / 2);
+      const bucketSize = rows.length / bucketCount;
+      const sampled = [];
+
+      for (let b = 0; b < bucketCount; b++) {
+        const start = Math.floor(b * bucketSize);
+        const end = Math.min(Math.floor((b + 1) * bucketSize), rows.length);
+        if (start >= end) continue;
+
+        let minIdx = start;
+        let maxIdx = start;
+        for (let i = start + 1; i < end; i++) {
+          const p = rows[i].power ?? 0;
+          if (p < (rows[minIdx].power ?? 0)) minIdx = i;
+          if (p > (rows[maxIdx].power ?? 0)) maxIdx = i;
+        }
+
+        if (minIdx === maxIdx) {
+          sampled.push(rows[minIdx]);
+        } else if (minIdx < maxIdx) {
+          sampled.push(rows[minIdx], rows[maxIdx]);
+        } else {
+          sampled.push(rows[maxIdx], rows[minIdx]);
+        }
+      }
+      return sampled;
+    };
+
     const loadDashboard = async () => {
       if (!supabaseClient && !initClient()) {
         setStatus("รอตั้งค่า Supabase", "bg-amber-500/20 text-amber-300");
@@ -169,30 +283,39 @@
       }
 
       const hours = Number(document.getElementById("timeRange").value);
-      const since = new Date(Date.now() - hours * 3600 * 1000).toISOString();
+      const sinceDate = new Date(Date.now() - hours * 3600 * 1000);
+      const since = sinceDate.toISOString();
 
       setStatus("กำลังโหลด...", "bg-sky-500/20 text-sky-300");
 
-      const { data, error } = await supabaseClient
-        .from("energy_logs")
-        .select("*")
-        .gte("created_at", since)
-        .order("created_at", { ascending: true })
-        .limit(5000);
+      const [latestRes, rangeRes] = await Promise.all([
+        supabaseClient
+          .from("energy_logs")
+          .select("*")
+          .order("created_at", { ascending: false })
+          .limit(10),
+        fetchAllLogsSince(since),
+      ]);
 
+      const error = latestRes.error || rangeRes.error;
       if (error) {
         console.error(error);
         setStatus("เชื่อมต่อผิดพลาด", "bg-red-500/20 text-red-300");
         return;
       }
 
-      if (!data || data.length === 0) {
+      const recentRows = latestRes.data || [];
+      const data = rangeRes.data || [];
+
+      if (recentRows.length === 0 && data.length === 0) {
         setStatus("เชื่อมต่อแล้ว (ยังไม่มีข้อมูล)", "bg-emerald-500/20 text-emerald-300");
         return;
       }
 
+      const monthRows = await getCurrentMonthRows(sinceDate.getTime(), data);
+
       setStatus("ONLINE", "bg-emerald-500/20 text-emerald-300");
-      const latest = data[data.length - 1];
+      const latest = recentRows[0] || data[data.length - 1];
       document.getElementById("lastUpdated").textContent =
         "อัปเดตล่าสุด: " + new Date(latest.created_at).toLocaleString("th-TH");
 
@@ -211,15 +334,41 @@
       document.getElementById("kpiDaily").textContent = `${(latest.daily_energy ?? 0).toFixed(3)} kWh`;
       document.getElementById("kpiCost").textContent = `ค่าไฟวันนี้: ${(latest.estimated_cost ?? 0).toFixed(2)} บาท`;
 
-      renderPowerChart(data);
+      renderPowerChart(data, hours);
       renderDailyChart(data);
-      renderTable(data.slice(-10).reverse());
+      renderMonthlySummary([...data, ...monthRows, ...recentRows]);
+      renderTable(recentRows);
     };
 
-    const renderPowerChart = (data) => {
-      const labels = data.map(d => new Date(d.created_at).toLocaleTimeString("th-TH", { hour: "2-digit", minute: "2-digit" }));
-      const powers = data.map(d => d.power ?? 0);
-      const currents = data.map(d => d.current ?? 0);
+    const getCurrentMonthRows = async (rangeSinceMs, rangeData) => {
+      const now = new Date();
+      const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
+      if (rangeSinceMs <= startOfMonth.getTime()) return rangeData;
+
+      const monthKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+      const cacheValid = monthCache.key === monthKey && (Date.now() - monthCache.fetchedAt) < 300000;
+      if (cacheValid) return monthCache.rows;
+
+      const res = await fetchAllLogsSince(startOfMonth.toISOString());
+      if (!res.error && res.data) {
+        monthCache = { key: monthKey, fetchedAt: Date.now(), rows: res.data };
+        return res.data;
+      }
+      return monthCache.rows || [];
+    };
+
+    const renderPowerChart = (data, hours) => {
+      const chartData = downsampleMinMax(data, 500);
+      const showDate = hours > 24;
+      const labels = chartData.map(d => {
+        const dt = new Date(d.created_at);
+        return showDate
+          ? dt.toLocaleString("th-TH", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" })
+          : dt.toLocaleTimeString("th-TH", { hour: "2-digit", minute: "2-digit" });
+      });
+      const fullTimestamps = chartData.map(d => new Date(d.created_at).toLocaleString("th-TH"));
+      const powers = chartData.map(d => d.power ?? 0);
+      const currents = chartData.map(d => d.current ?? 0);
 
       if (powerChart) powerChart.destroy();
       powerChart = new Chart(document.getElementById("powerChart"), {
@@ -227,15 +376,22 @@
         data: {
           labels,
           datasets: [
-            { label: "Power (W)", data: powers, borderColor: "#facc15", backgroundColor: "rgba(250,204,21,0.1)", tension: 0.3, pointRadius: 0, yAxisID: "y" },
-            { label: "Current (A)", data: currents, borderColor: "#38bdf8", tension: 0.3, pointRadius: 0, yAxisID: "y1" },
+            { label: "Power (W)", data: powers, borderColor: "#facc15", backgroundColor: "rgba(250,204,21,0.1)", tension: 0.1, pointRadius: 0, yAxisID: "y" },
+            { label: "Current (A)", data: currents, borderColor: "#38bdf8", tension: 0.1, pointRadius: 0, yAxisID: "y1" },
           ],
         },
         options: {
           responsive: true,
           maintainAspectRatio: false,
           interaction: { mode: "index", intersect: false },
-          plugins: { legend: { labels: { color: "#cbd5e1" } } },
+          plugins: {
+            legend: { labels: { color: "#cbd5e1" } },
+            tooltip: {
+              callbacks: {
+                title: (items) => (items.length ? fullTimestamps[items[0].dataIndex] : ""),
+              },
+            },
+          },
           scales: {
             x: { ticks: { color: "#94a3b8", maxTicksLimit: 8 }, grid: { color: "#1e293b" } },
             y: { type: "linear", position: "left", ticks: { color: "#facc15" }, grid: { color: "#334155" } },
@@ -245,18 +401,42 @@
       });
     };
 
-    const renderDailyChart = (data) => {
-      // สรุปค่าสูงสุดของ daily_energy ในแต่ละวัน
+    const summarizeByDay = (rows) => {
+      // สรุปค่าสูงสุดของ daily_energy และ estimated_cost ในแต่ละวัน (เรียงตามวันที่จริง)
       const byDay = {};
-      for (const row of data) {
-        const day = new Date(row.created_at).toLocaleDateString("th-TH", { day: "2-digit", month: "short" });
-        if (!byDay[day] || (row.daily_energy ?? 0) > byDay[day].kwh) {
-          byDay[day] = { kwh: row.daily_energy ?? 0, cost: row.estimated_cost ?? 0 };
+      for (const row of rows) {
+        const dt = new Date(row.created_at);
+        const y = dt.getFullYear();
+        const m = String(dt.getMonth() + 1).padStart(2, "0");
+        const d = String(dt.getDate()).padStart(2, "0");
+        const dateKey = `${y}-${m}-${d}`;
+        const monthKey = `${y}-${m}`;
+
+        if (!byDay[dateKey]) {
+          byDay[dateKey] = {
+            dateKey,
+            monthKey,
+            dayLabel: dt.toLocaleDateString("th-TH", { day: "2-digit", month: "short" }),
+            monthLabel: dt.toLocaleDateString("th-TH", { month: "short", year: "numeric" }),
+            kwh: 0,
+            cost: 0,
+          };
+        }
+        if ((row.daily_energy ?? 0) > byDay[dateKey].kwh) {
+          byDay[dateKey].kwh = row.daily_energy ?? 0;
+        }
+        if ((row.estimated_cost ?? 0) > byDay[dateKey].cost) {
+          byDay[dateKey].cost = row.estimated_cost ?? 0;
         }
       }
-      const labels = Object.keys(byDay);
-      const kwhs = labels.map(d => byDay[d].kwh);
-      const costs = labels.map(d => byDay[d].cost);
+      return Object.values(byDay).sort((a, b) => a.dateKey.localeCompare(b.dateKey));
+    };
+
+    const renderDailyChart = (data) => {
+      const days = summarizeByDay(data);
+      const labels = days.map(d => d.dayLabel);
+      const kwhs = days.map(d => d.kwh);
+      const costs = days.map(d => d.cost);
 
       if (dailyChart) dailyChart.destroy();
       dailyChart = new Chart(document.getElementById("dailyChart"), {
@@ -278,6 +458,75 @@
           },
         },
       });
+    };
+
+    const renderMonthlySummary = (rows) => {
+      const days = summarizeByDay(rows);
+      const byMonth = {};
+      for (const day of days) {
+        if (!byMonth[day.monthKey]) {
+          byMonth[day.monthKey] = {
+            monthKey: day.monthKey,
+            monthLabel: day.monthLabel,
+            days: 0,
+            kwh: 0,
+            cost: 0,
+          };
+        }
+        byMonth[day.monthKey].days += 1;
+        byMonth[day.monthKey].kwh += day.kwh;
+        byMonth[day.monthKey].cost += day.cost;
+      }
+
+      const months = Object.values(byMonth).sort((a, b) => a.monthKey.localeCompare(b.monthKey));
+      const now = new Date();
+      const currentMonthKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+      const currentMonth = byMonth[currentMonthKey];
+
+      if (currentMonth) {
+        document.getElementById("kpiMonthly").textContent = `${currentMonth.kwh.toFixed(2)} kWh`;
+        document.getElementById("kpiMonthlyCost").textContent =
+          `ค่าไฟเดือนนี้: ${currentMonth.cost.toFixed(2)} บาท (${currentMonth.days} วัน)`;
+      } else {
+        document.getElementById("kpiMonthly").textContent = "- kWh";
+        document.getElementById("kpiMonthlyCost").textContent = "ค่าไฟเดือนนี้: - บาท";
+      }
+
+      if (monthlyChart) monthlyChart.destroy();
+      monthlyChart = new Chart(document.getElementById("monthlyChart"), {
+        type: "bar",
+        data: {
+          labels: months.map(m => m.monthLabel),
+          datasets: [
+            { label: "Energy (kWh)", data: months.map(m => Number(m.kwh.toFixed(2))), backgroundColor: "#a855f7", borderRadius: 4 },
+            { label: "Cost (THB)", data: months.map(m => Number(m.cost.toFixed(2))), backgroundColor: "#38bdf8", borderRadius: 4 },
+          ],
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          plugins: { legend: { labels: { color: "#cbd5e1" } } },
+          scales: {
+            x: { ticks: { color: "#94a3b8" }, grid: { display: false } },
+            y: { ticks: { color: "#94a3b8" }, grid: { color: "#334155" } },
+          },
+        },
+      });
+
+      const tbody = document.getElementById("monthlyTableBody");
+      if (months.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="5" class="py-4 text-center text-slate-500">ยังไม่มีข้อมูล</td></tr>';
+        return;
+      }
+      tbody.innerHTML = [...months].reverse().map(m => `
+        <tr class="hover:bg-slate-800/50">
+          <td class="py-2 px-3 font-medium text-slate-200">${m.monthLabel}</td>
+          <td class="py-2 px-3">${m.days} วัน</td>
+          <td class="py-2 px-3 text-purple-300 font-medium">${m.kwh.toFixed(2)}</td>
+          <td class="py-2 px-3 text-slate-300">${(m.kwh / m.days).toFixed(2)}</td>
+          <td class="py-2 px-3 text-sky-300 font-medium">${m.cost.toFixed(2)}</td>
+        </tr>
+      `).join("");
     };
 
     const renderTable = (rows) => {

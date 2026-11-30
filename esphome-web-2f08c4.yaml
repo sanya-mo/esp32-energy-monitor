@@ -1,8 +1,8 @@
 substitutions:
   name: esphome-web-esp32
   friendly_name: ESPHome ESP32 Energy Monitor
-  # อัตราค่าไฟฟ้าเฉลี่ย (บาท/หน่วย kWh)
-  electricity_rate: "4.50"
+  # อัตราค่าไฟฟ้าเริ่มต้น (บาท/หน่วย kWh) - สามารถปรับและบันทึกค่าถาวรผ่านหน้าเว็บได้
+  default_electricity_rate: "4.50"
   # Load secrets from secrets.yaml.
   telegram_bot_token: !secret telegram_bot_token
   telegram_chat_id: !secret telegram_chat_id
@@ -237,11 +237,12 @@ script:
                       json:
                         chat_id: "${telegram_chat_id}"
                         text: !lambda |-
-                          char msg[160];
-                          float cost = id(daily_report_energy) * ${electricity_rate};
+                          char msg[180];
+                          float rate = id(electricity_rate).has_state() ? id(electricity_rate).state : ${default_electricity_rate};
+                          float cost = id(daily_report_energy) * rate;
                           snprintf(msg, sizeof(msg),
-                            "📊 [สรุปยอดใช้ไฟประจำวัน]\nพลังงานไฟฟ้ารวม: %.3f kWh\nค่าไฟประมาณ: %.2f บาท",
-                            id(daily_report_energy), cost);
+                            "📊 [สรุปยอดใช้ไฟประจำวัน]\nพลังงานไฟฟ้ารวม: %.3f kWh\nค่าไฟประมาณ: %.2f บาท (เรท %.2f ฿/หน่วย)",
+                            id(daily_report_energy), cost, rate);
                           return std::string(msg);
                       on_response:
                         then:
@@ -340,7 +341,8 @@ script:
                   float e = id(pzem_energy).has_state() ? id(pzem_energy).state : 0.0f;
                   float f = id(pzem_frequency).has_state() ? id(pzem_frequency).state : 0.0f;
                   float de = id(pzem_daily_energy).state;
-                  float cost = de * ${electricity_rate};
+                  float rate = id(electricity_rate).has_state() ? id(electricity_rate).state : ${default_electricity_rate};
+                  float cost = de * rate;
                   snprintf(json_body, sizeof(json_body),
                     "{\"voltage\":%.2f,\"current\":%.3f,\"power\":%.2f,\"power_factor\":%.3f,\"energy_total\":%.1f,\"frequency\":%.2f,\"daily_energy\":%.3f,\"estimated_cost\":%.2f}",
                     v, c, p, pf, e, f, de, cost);
@@ -404,6 +406,22 @@ switch:
       - component.update: lcd_display
     turn_off_action:
       - component.update: lcd_display
+
+number:
+  - platform: template
+    name: "อัตราค่าไฟฟ้า (Electricity Rate)"
+    id: electricity_rate
+    icon: "mdi:currency-thb"
+    unit_of_measurement: "฿/kWh"
+    min_value: 0.0
+    max_value: 20.0
+    step: 0.01
+    mode: box
+    optimistic: true
+    restore_value: true
+    initial_value: ${default_electricity_rate}
+    on_value:
+      - component.update: pzem_daily_cost
 
 # ========================================================
 # 7. Sensors & Telemetry
@@ -484,6 +502,20 @@ sensor:
     filters:
       - multiply: 0.001
 
+  - platform: template
+    name: "1.8 ค่าไฟวันนี้ประมาณ (Estimated Daily Cost)"
+    id: pzem_daily_cost
+    unit_of_measurement: "฿"
+    accuracy_decimals: 2
+    icon: "mdi:cash"
+    update_interval: 5s
+    lambda: |-
+      if (!id(pzem_daily_energy).has_state()) {
+        return {};
+      }
+      float rate = id(electricity_rate).has_state() ? id(electricity_rate).state : ${default_electricity_rate};
+      return id(pzem_daily_energy).state * rate;
+
   - platform: wifi_signal
     name: "2.1 ระดับสัญญาณ WiFi (WiFi Signal)"
     icon: "mdi:wifi"
@@ -504,3 +536,4 @@ udp:
     - pzem_energy
     - pzem_frequency
     - pzem_daily_energy
+    - pzem_daily_cost
